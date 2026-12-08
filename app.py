@@ -241,5 +241,5 @@ def generate_insights(pe, forward_pe, peg, div, rsi, ma50, ma200, beta, roe, deb
         if pe < 15: positives.append("Låg värdering (P/E under 15).")
         elif pe > 30: risks.append("Mycket hög värdering (P/E över 30).")
     if pe is not None and forward_pe is not None and not pd.isna(pe) and not pd.isna(forward_pe) and pe > 0 and forward_pe > 0:
-        if forward_pe < pe * 0.85:
-            positives.append(f"Vinsten väntas växa kraftigt (Forward P/E {round(forward_pe, 1)} vs P/E {round(pe, 
+        if forward_pe < pe * 0.85:)
+            positives.append(f"Vinsten väntas växa kraftigt (Forward P/E {round(forward_pe, 1)} vs P/E {round(pe,)
