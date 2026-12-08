@@ -7,7 +7,7 @@ import json
 import os
 import altair as alt
 import time
-from datetime import datetime
+from datetime import datetime, date
 
 # --- Databas för Sparlistan ---
 DB_FILE = "watchlist.json"
@@ -27,6 +27,25 @@ def save_watchlist(watchlist):
     with open(DB_FILE, "w") as f:
         json.dump(watchlist, f)
 
+# --- Förklaringar för nybörjare (visas vid klick/hover på ?-ikonen) ---
+METRIC_HELP = {
+    'pe': "P/E (Price/Earnings) visar hur många årsvinster du betalar för aktien. Lägre är ofta billigare (under 15 anses lågt), medan snabbväxande techbolag ofta har högre P/E.",
+    'forward_pe': "Forward P/E baseras på den vinst analytikerna tror att bolaget gör nästa år. Om Forward P/E är lägre än dagens P/E betyder det att vinsten förväntas växa.",
+    'peg': "PEG-talet jämför P/E-talet med bolagets vinsttillväxt. Under 1,0 betyder att aktien kan vara billig i förhållande till hur snabbt bolaget växer.",
+    'div': "Direktavkastning visar hur många procent av aktiekursen bolaget delar ut i kontanter varje år. Över 3 % anses vara en bra utdelning.",
+    'rsi': "RSI (Relative Strength Index, 0–100) mäter om aktien stigit eller fallit för snabbt. Under 30 = översåld (möjligt köpläge). Över 70 = överköpt (risk för rekyl).",
+    'trend': "Jämför 50-dagars medelvärde (MA50) med 200-dagars (MA200). När MA50 ligger över MA200 (Golden Cross) är aktien i en stark långsiktig uppåttrend.",
+    'roe': "ROE (Return on Equity) visar hur bra bolaget är på att skapa vinst av ägarnas pengar. Över 15 % tyder på ett mycket lönsamt kvalitetsbolag.",
+    'margin': "Vinstmarginal visar hur många procent av varje försäljningskrona som blir kvar som ren vinst. Hög marginal (över 15 %) ger en bra buffert i sämre tider.",
+    'debt': "Debt/Equity (Skuldsättningsgrad) visar hur mycket skulder bolaget har jämfört med eget kapital. Under 80 % är tryggt; över 150–200 % innebär högre risk vid höga räntor.",
+    'rev_growth': "Omsättningstillväxt visar hur mycket bolagets totala försäljning har ökat (eller minskat) jämfört med året innan. Positiv tillväxt visar att efterfrågan ökar.",
+    'fcf': "Fritt kassaflöde (Free Cash Flow) är de riktiga pengar som blir kvar i kassan efter alla utgifter och investeringar. Positivt kassaflöde behövs för utdelning och tillväxt.",
+    'rvol': "Relativ volym jämför dagens handelsvolym med snittet de senaste 20 dagarna. Över 1,5x betyder att ovanligt många köper/säljer just nu (ofta stora investerare).",
+    'short': "Blankningsgrad visar hur stor andel av aktierna som är lånade för att satsa på kursfall. Låg siffra är tryggare; hög siffra (över 10 %) innebär stor skepsis på marknaden.",
+    'bollinger': "Räknas ut med Bollingerband (20 dagar). Köp-stöd är den nedre gränsen där aktien ofta studsar uppåt, och sälj-motstånd är taket där den ofta tar paus.",
+    'dca': "Dollar Cost Averaging (köpstege) innebär att du delar upp ditt köp i flera steg (25% / 35% / 40%) och köper mer om aktien faller till viktiga tekniska nivåer. Det sänker ditt snittpris (GAV) och minskar risken att köpa på toppen."
+}
+
 # --- Listor för Skanning ---
 STHLM_TICKERS = [
     "VOLV-B.ST", "INVE-B.ST", "ATCO-A.ST", "HM-B.ST", "SEB-A.ST", 
@@ -43,7 +62,6 @@ NASDAQ_TICKERS = [
     "AMAT", "MU", "CRWD", "PANW"
 ]
 
-# Rensad och uppdaterad lista! Inga avlistade "spök-aktier"
 STHLM_EXPANDED = STHLM_TICKERS + [
     "CAST.ST", "BALD-B.ST", "SBB-B.ST", "FABG.ST", "WALL-B.ST", 
     "NYF.ST", "DIOS.ST", "CORE-A.ST", "NP3.ST", "CATE.ST", 
@@ -77,6 +95,22 @@ def search_ticker_by_name(query):
     except:
         return []
 
+# --- Jämförelseindex (OMXS30 / S&P 500) med egen cache ---
+@st.cache_data(ttl=1800, show_spinner=False)
+def get_benchmark_1y_return(is_swedish):
+    idx_ticker = "^OMX" if is_swedish else "^GSPC"
+    idx_name = "OMXS30" if is_swedish else "S&P 500"
+    try:
+        hist = yf.Ticker(idx_ticker).history(period="1y")
+        if not hist.empty and len(hist) > 10:
+            first = float(hist['Close'].iloc[0])
+            last = float(hist['Close'].iloc[-1])
+            if first > 0:
+                return idx_name, ((last - first) / first) * 100
+    except:
+        pass
+    return idx_name, None
+
 # --- Blixtsnabb Pris-skanner för Vinnar-fliken ---
 @st.cache_data(ttl=1800, show_spinner=False)
 def get_top_winners(market):
@@ -99,7 +133,52 @@ def get_top_winners(market):
     sorted_tickers = sorted(returns.items(), key=lambda x: x[1], reverse=True)[:30]
     return sorted_tickers
 
-# --- Analysverktyg ---
+# --- Hjälpfunktioner ---
+def format_large_number(num, currency=""):
+    if num is None or pd.isna(num): return "Saknas"
+    abs_num = abs(num)
+    sign = "-" if num < 0 else ""
+    if abs_num >= 1e9:
+        return f"{sign}{round(abs_num / 1e9, 2)} mdr {currency}".strip()
+    elif abs_num >= 1e6:
+        return f"{sign}{round(abs_num / 1e6, 1)} mn {currency}".strip()
+    else:
+        return f"{sign}{round(abs_num, 0)} {currency}".strip()
+
+def build_dca_plan(curr_price, lower_band, ma200, week52_low):
+    if not curr_price or curr_price <= 0:
+        return []
+
+    # Steg 1 (25%): Tekniskt stöd (Bollinger) om det ligger strax under dagens kurs, annars dagens pris
+    if lower_band and (curr_price * 0.85 <= lower_band < curr_price * 0.99):
+        p1 = lower_band
+        r1 = "Tekniskt stöd (Bollinger-botten)"
+    else:
+        p1 = curr_price
+        r1 = "Dagens kurs (startpost)"
+
+    # Steg 2 (35%): MA200 om den ligger tydligt under Steg 1, annars -8% från Steg 1
+    if ma200 and (p1 * 0.75 <= ma200 <= p1 * 0.96):
+        p2 = ma200
+        r2 = "200-dagarslinjen (MA200)"
+    else:
+        p2 = p1 * 0.92
+        r2 = "Dipp (-8 % från Steg 1)"
+
+    # Steg 3 (40%): Nära 52-veckors lägsta om den ligger i rimligt spann under Steg 2, annars -10% från Steg 2
+    if week52_low and (p2 * 0.75 <= week52_low <= p2 * 0.95):
+        p3 = week52_low
+        r3 = "Nära 52-veckors lägsta"
+    else:
+        p3 = p2 * 0.90
+        r3 = "Djupare dipp (-10 % från Steg 2)"
+
+    return [
+        {"steg": "Steg 1", "pris": p1, "andel": 0.25, "anledning": r1},
+        {"steg": "Steg 2", "pris": p2, "andel": 0.35, "anledning": r2},
+        {"steg": "Steg 3", "pris": p3, "andel": 0.40, "anledning": r3},
+    ]
+
 def analyze_news_sentiment(title):
     title_lower = title.lower()
     pos_words = ['up', 'higher', 'jump', 'surge', 'buy', 'growth', 'profit', 'beat', 'bull', 'upgrade', 'high', 'dividend', 'upp', 'köp', 'vinst', 'höjer', 'stiger', 'lyfter', 'rekord', 'soar', 'strong']
@@ -133,16 +212,49 @@ def get_label(value, metric_type):
     elif metric_type == 'trend':
         if value > 0: return "(Bra 🟢)"
         else: return "(Dålig 🔴)"
+    elif metric_type == 'roe':
+        if value >= 0.15: return "(Stark 🟢)"
+        elif value >= 0.08: return "(Medel 🟡)"
+        else: return "(Svag 🔴)"
+    elif metric_type == 'margin':
+        if value >= 0.15: return "(Hög 🟢)"
+        elif value >= 0.05: return "(Medel 🟡)"
+        else: return "(Låg 🔴)"
+    elif metric_type == 'debt':
+        if value < 80: return "(Låg 🟢)"
+        elif value <= 150: return "(Medel 🟡)"
+        else: return "(Hög 🔴)"
     return ""
 
-def generate_insights(pe, peg, div, rsi, ma50, ma200, beta):
+def get_action_stamp(score, current_price, ma200, rsi):
+    below_ma200 = (current_price is not None and ma200 is not None and current_price < ma200)
+    overbought = (rsi is not None and rsi > 70)
+
+    if score >= 70 and not below_ma200 and not overbought:
+        return "🟢 BRA KÖPLÄGE", "success", "Hög poäng och stabil trend över 200-dagarslinjen."
+    elif score < 45 or (below_ma200 and score < 60):
+        return "🔴 UNDVIK / SÄLJ JUST NU", "error", "Låg poäng eller svag huvudtrend under 200-dagarslinjen."
+    else:
+        reason = "Överköpt (hög RSI) – invänta gärna en rekyl." if overbought else "Blandade signaler – håll under bevakning."
+        return "🟡 AVVAKTA / BEVAKA", "warning", reason
+
+def generate_insights(pe, forward_pe, peg, div, rsi, ma50, ma200, beta, roe, debt_to_equity):
     positives, risks = [], []
     if pe is not None and not pd.isna(pe) and pe > 0:
         if pe < 15: positives.append("Låg värdering (P/E under 15).")
         elif pe > 30: risks.append("Mycket hög värdering (P/E över 30).")
+    if pe is not None and forward_pe is not None and not pd.isna(pe) and not pd.isna(forward_pe) and pe > 0 and forward_pe > 0:
+        if forward_pe < pe * 0.85:
+            positives.append(f"Vinsten väntas växa kraftigt (Forward P/E {round(forward_pe, 1)} vs P/E {round(pe, 1)}).")
+        elif forward_pe > pe * 1.15:
+            risks.append(f"Vinsten väntas minska framöver (Forward P/E {round(forward_pe, 1)} är högre än P/E {round(pe, 1)}).")
     if peg is not None and not pd.isna(peg) and peg > 0:
         if peg < 1.0: positives.append("Bolaget växer snabbt mot prislappen (PEG under 1.0).")
         elif peg > 2.0: risks.append("Tillväxttakten motiverar kanske inte prislappen (PEG över 2.0).")
+    if roe is not None and not pd.isna(roe) and roe >= 0.20:
+        positives.append(f"Hög kapitalavkastning (ROE {round(roe*100, 1)}%).")
+    if debt_to_equity is not None and not pd.isna(debt_to_equity) and debt_to_equity > 200:
+        risks.append(f"Hög skuldsättning (Debt/Equity {round(debt_to_equity, 0)}%).")
     if div is not None and not pd.isna(div) and div > 0.03:
         positives.append(f"Hög direktavkastning ({round(div*100,1)}%).")
     elif div is None or pd.isna(div) or div == 0:
@@ -207,6 +319,29 @@ def safe_val(val):
     if pd.isna(val): return None
     return float(val)
 
+def get_next_earnings_date(ticker, info):
+    today = date.today()
+    try:
+        cal = ticker.calendar
+        if isinstance(cal, dict) and 'Earnings Date' in cal:
+            dates = cal['Earnings Date']
+            if isinstance(dates, list) and len(dates) > 0:
+                d = dates[0]
+                if isinstance(d, datetime): d = d.date()
+                if isinstance(d, date) and d >= today:
+                    return d
+    except:
+        pass
+    try:
+        ts = info.get('earningsTimestamp') or info.get('earningsTimestampStart')
+        if ts:
+            d = datetime.fromtimestamp(ts).date()
+            if d >= today:
+                return d
+    except:
+        pass
+    return None
+
 def get_historical_scores(ticker_symbol, current_pe, current_peg, dividend, recommendation):
     ticker = yf.Ticker(ticker_symbol)
     hist = ticker.history(period="2y")
@@ -233,14 +368,14 @@ def get_historical_scores(ticker_symbol, current_pe, current_peg, dividend, reco
     swe_months = {1: "Januari", 2: "Februari", 3: "Mars", 4: "April", 5: "Maj", 6: "Juni", 7: "Juli", 8: "Augusti", 9: "September", 10: "Oktober", 11: "November", 12: "December"}
     history_dict = {}
     
-    for date, row in monthly_data.iterrows():
+    for dt, row in monthly_data.iterrows():
         close_price = safe_val(row['Close'])
         if not close_price: continue
         hist_pe = close_price / eps if eps else None
         hist_div = (dividend * current_price) / close_price if (dividend and current_price) else None
         hist_peg = current_peg * (hist_pe / current_pe) if (current_peg and current_pe and current_pe > 0 and hist_pe) else None
         s, _ = calculate_score_100(hist_pe, hist_peg, hist_div, recommendation, safe_val(row['RSI']), safe_val(row['MACD_Diff']), safe_val(row['MA50']), safe_val(row['MA200']))
-        month_str = f"{swe_months[date.month]} '{str(date.year)[-2:]}"
+        month_str = f"{swe_months[dt.month]} '{str(dt.year)[-2:]}"
         history_dict[month_str] = s
         
     return history_dict
@@ -258,14 +393,26 @@ def fetch_stock_data(ticker_symbol):
             return None
         
     pe = info.get('trailingPE', None)
+    forward_pe = info.get('forwardPE', None)
     peg = info.get('pegRatio', info.get('trailingPegRatio', None))
     div = info.get('dividendYield', None)
     beta = info.get('beta', None)
     recommendation = info.get('recommendationKey', None)
     target_price = info.get('targetMeanPrice', None)
     
+    roe = info.get('returnOnEquity', None)
+    profit_margin = info.get('profitMargins', None)
+    debt_to_equity = info.get('debtToEquity', None)
+    rev_growth = info.get('revenueGrowth', None)
+    fcf = info.get('freeCashflow', None)
+    short_pct = info.get('shortPercentOfFloat', None)
+    
     current_price = info.get('currentPrice') or info.get('regularMarketPrice') or info.get('previousClose')
     currency = info.get('currency', 'SEK')
+    
+    week52_high = info.get('fiftyTwoWeekHigh', None)
+    week52_low = info.get('fiftyTwoWeekLow', None)
+    next_earnings = get_next_earnings_date(ticker, info)
     
     news = {'positive': [], 'negative': [], 'neutral': []}
     try:
@@ -281,10 +428,29 @@ def fetch_stock_data(ticker_symbol):
         pass
     
     hist_5y_data = ticker.history(period="5y")
-    hist_5y = hist_5y_data['Close'] if not hist_5y_data.empty and 'Close' in hist_5y_data.columns else pd.Series()
+    hist_5y_df = pd.DataFrame()
+    if not hist_5y_data.empty and 'Close' in hist_5y_data.columns:
+        df_tmp = hist_5y_data[['Close']].copy()
+        df_tmp['MA50'] = df_tmp['Close'].rolling(window=50).mean()
+        df_tmp['MA200'] = df_tmp['Close'].rolling(window=200).mean()
+        df_tmp = df_tmp.reset_index()
+        df_tmp.columns = ['Datum', 'Pris', 'MA50', 'MA200']
+        hist_5y_df = df_tmp
     
     hist_1y = ticker.history(period="1y") 
-    rsi = macd_diff = ma50 = ma200 = lower_band = upper_band = None
+    rsi = macd_diff = ma50 = ma200 = lower_band = upper_band = rvol = stock_1y_ret = None
+    
+    if not hist_1y.empty and len(hist_1y) >= 20:
+        if 'Volume' in hist_1y.columns:
+            avg_vol_20 = safe_val(hist_1y['Volume'].tail(20).mean())
+            latest_vol = safe_val(hist_1y['Volume'].iloc[-1])
+            if avg_vol_20 and avg_vol_20 > 0 and latest_vol is not None:
+                rvol = latest_vol / avg_vol_20
+                
+        first_1y = safe_val(hist_1y['Close'].iloc[0])
+        last_1y = safe_val(hist_1y['Close'].iloc[-1])
+        if first_1y and first_1y > 0 and last_1y:
+            stock_1y_ret = ((last_1y - first_1y) / first_1y) * 100
     
     if not hist_1y.empty and len(hist_1y) >= 200:
         delta = hist_1y['Close'].diff()
@@ -304,30 +470,41 @@ def fetch_stock_data(ticker_symbol):
         lower_band = safe_val((ma20 - 2 * std20).iloc[-1])
         upper_band = safe_val((ma20 + 2 * std20).iloc[-1])
         
-    # Krockkudde ifall Yahoos API saknar current_price
     if current_price is None and not hist_1y.empty and 'Close' in hist_1y.columns and len(hist_1y['Close']) > 0:
         current_price = safe_val(hist_1y['Close'].iloc[-1])
+        
+    if not hist_1y.empty and 'Close' in hist_1y.columns:
+        if week52_high is None: week52_high = safe_val(hist_1y['Close'].max())
+        if week52_low is None: week52_low = safe_val(hist_1y['Close'].min())
+
+    is_swedish = ticker_symbol.upper().endswith(".ST")
+    benchmark_name, benchmark_1y_ret = get_benchmark_1y_return(is_swedish)
 
     score, breakdown = calculate_score_100(pe, peg, div, recommendation, rsi, macd_diff, ma50, ma200)
-    positives, risks = generate_insights(pe, peg, div, rsi, ma50, ma200, beta)
+    positives, risks = generate_insights(pe, forward_pe, peg, div, rsi, ma50, ma200, beta, roe, debt_to_equity)
     historical_scores = get_historical_scores(ticker_symbol, pe, peg, div, recommendation)
     
     fetch_time = datetime.now().strftime("%H:%M:%S")
     
     return {
         'info': info, 'score': score, 'breakdown': breakdown, 
-        'pe': pe, 'peg': peg, 'div': div, 'rsi': rsi, 'ma50': ma50, 'ma200': ma200,
+        'pe': pe, 'forward_pe': forward_pe, 'peg': peg, 'div': div, 'rsi': rsi, 'ma50': ma50, 'ma200': ma200,
+        'roe': roe, 'profit_margin': profit_margin, 'debt_to_equity': debt_to_equity,
+        'rev_growth': rev_growth, 'fcf': fcf, 'short_pct': short_pct, 'rvol': rvol,
+        'stock_1y_ret': stock_1y_ret, 'benchmark_name': benchmark_name, 'benchmark_1y_ret': benchmark_1y_ret,
         'positives': positives, 'risks': risks, 'lower_band': lower_band, 'upper_band': upper_band, 
         'target_price': target_price, 'current_price': current_price, 'currency': currency,
-        'hist_5y': hist_5y, 'historical_scores': historical_scores, 'ticker': ticker_symbol, 'news': news,
+        'week52_high': week52_high, 'week52_low': week52_low, 'next_earnings': next_earnings,
+        'hist_5y_df': hist_5y_df, 'historical_scores': historical_scores, 'ticker': ticker_symbol, 'news': news,
         'fetch_time': fetch_time
     }
 
 # --- RENDERING FUNKTION FÖR ANALYS ---
 def show_full_analysis(data, ticker, context_key):
-    if data.get('current_price'):
-        curr_price = data['current_price']
-        curr_sym = data.get('currency', '')
+    curr_price = data.get('current_price')
+    curr_sym = data.get('currency', '')
+    
+    if curr_price:
         st.subheader(f"Dagens pris: {round(curr_price, 2)} {curr_sym}")
         st.caption(f"🕒 Siffrorna hämtades från börsen: {data.get('fetch_time', 'Okänt')}")
         
@@ -339,24 +516,127 @@ def show_full_analysis(data, ticker, context_key):
             st.markdown(f"**Prognos om 1 år (Analytiker):** {round(target, 2)} {curr_sym} (<span style='color:{up_color}'>{sign}{round(upside, 1)}%</span>)", unsafe_allow_html=True)
         else:
             st.markdown("**Prognos om 1 år:** Saknas")
-    
+
+    next_earnings = data.get('next_earnings')
+    if next_earnings:
+        days_left = (next_earnings - date.today()).days
+        date_str = next_earnings.strftime("%Y-%m-%d")
+        if 0 <= days_left <= 14:
+            st.warning(f"⚠️ **Rapportvarning:** Nästa kvartalsrapport är om **{days_left} dagar** ({date_str}). Räkna med kraftiga kurssvängningar!")
+        elif days_left > 14:
+            st.caption(f"📅 Nästa kvartalsrapport: {date_str} (om {days_left} dagar)")
+
     score = data['score']
     color = "green" if score >= 75 else "orange" if score >= 50 else "red"
     st.markdown(f"<h1 style='text-align: center; color: {color}; font-size: 80px;'>{score} / 100</h1>", unsafe_allow_html=True)
+
+    stamp_title, stamp_type, stamp_desc = get_action_stamp(score, curr_price, data.get('ma200'), data.get('rsi'))
+    if stamp_type == "success":
+        st.success(f"**{stamp_title}** — {stamp_desc}")
+    elif stamp_type == "error":
+        st.error(f"**{stamp_title}** — {stamp_desc}")
+    else:
+        st.warning(f"**{stamp_title}** — {stamp_desc}")
+
+    w52_high = data.get('week52_high')
+    w52_low = data.get('week52_low')
+    if curr_price and w52_high and w52_low and w52_high > w52_low:
+        st.markdown("### 🏷️ 52-veckors Rea-mätare")
+        pos = min(max((curr_price - w52_low) / (w52_high - w52_low), 0.0), 1.0)
+        dist_from_high = ((curr_price - w52_high) / w52_high) * 100
+        st.progress(pos)
+        c_low, c_mid, c_high = st.columns([2, 3, 2])
+        with c_low: st.caption(f"Lägsta: **{round(w52_low, 2)}**")
+        with c_mid: st.markdown(f"<div style='text-align:center; font-size:14px;'><b>{round(dist_from_high, 1)}%</b> från årshögsta</div>", unsafe_allow_html=True)
+        with c_high: st.markdown(f"<div style='text-align:right; font-size:12px; color:gray;'>Högsta: <b>{round(w52_high, 2)}</b></div>", unsafe_allow_html=True)
 
     st.markdown("### 💡 Insikter om aktien")
     col_pos, col_neg = st.columns(2)
     with col_pos: st.success("**Möjligheter:**\n" + "\n".join([f"- {p}" for p in data['positives']]))
     with col_neg: st.error("**Risker:**\n" + "\n".join([f"- {r}" for r in data['risks']]))
 
-    st.markdown("### 🎯 Tekniska Prisnivåer (Köp/Sälj)")
+    st.markdown("### 🎯 Tekniska Prisnivåer (Köp/Sälj)", help=METRIC_HELP['bollinger'])
     col_buy, col_sell = st.columns(2)
     with col_buy:
-        if data['lower_band']: st.success(f"**🟢 Köp-stöd:**\n\nRunt **{round(data['lower_band'], 2)} {data.get('currency', '')}**")
+        if data['lower_band']: st.success(f"**🟢 Köp-stöd:**\n\nRunt **{round(data['lower_band'], 2)} {curr_sym}**")
         else: st.success("**🟢 Köp-stöd:** Data saknas")
     with col_sell:
-        if data['upper_band']: st.error(f"**🔴 Sälj-motstånd:**\n\nRunt **{round(data['upper_band'], 2)} {data.get('currency', '')}**")
+        if data['upper_band']: st.error(f"**🔴 Sälj-motstånd:**\n\nRunt **{round(data['upper_band'], 2)} {curr_sym}**")
         else: st.error("**🔴 Sälj-motstånd:** Data saknas")
+
+    # --- NYTT: KÖPSTEGE (DCA-PLAN VID DIPP) ---
+    dca_steps = build_dca_plan(curr_price, data.get('lower_band'), data.get('ma200'), w52_low)
+    if dca_steps:
+        st.markdown("### 🪜 Köpstege vid dipp (DCA-plan)", help=METRIC_HELP['dca'])
+        planned_amount = st.number_input(
+            "Planerad total investering (t.ex. i kr):",
+            min_value=100,
+            max_value=10000000,
+            value=10000,
+            step=1000,
+            key=f"dca_amount_{context_key}_{ticker}"
+        )
+        dca_rows = []
+        total_shares = 0.0
+        for s in dca_steps:
+            belopp = planned_amount * s['andel']
+            total_shares += belopp / s['pris']
+            diff_pct = ((s['pris'] - curr_price) / curr_price) * 100
+            diff_str = f"{round(diff_pct, 1)}%" if diff_pct < -0.1 else "Idag"
+            dca_rows.append({
+                "Steg": s['steg'],
+                "Köp-pris": f"{round(s['pris'], 2)} {curr_sym} ({diff_str})",
+                "Andel": f"{int(s['andel'] * 100)}%",
+                "Belopp": f"{int(round(belopp)):,} kr".replace(",", " "),
+                "Nivå / Anledning": s['anledning']
+            })
+        st.table(pd.DataFrame(dca_rows))
+        if total_shares > 0:
+            avg_price = planned_amount / total_shares
+            gav_discount = ((avg_price - curr_price) / curr_price) * 100
+            st.caption(f"💡 **Snittpris (GAV) om alla 3 stegen går in:** **{round(avg_price, 2)} {curr_sym}** ({round(gav_discount, 1)}% lägre än dagens pris).")
+
+    # --- PROFFSDATA MED ?-FÖRKLARINGAR ---
+    st.markdown("### 💼 Proffsdata: Kvalitet, Tillväxt & Marknad")
+    p_col1, p_col2 = st.columns(2)
+    with p_col1:
+        st.markdown("**Kvalitet & Skuldsättning**")
+        roe_val = f"{round(data['roe']*100, 1)}%" if data.get('roe') is not None else "-"
+        st.markdown(f"**ROE (Kapitalavk.):** {roe_val} {get_label(data.get('roe'), 'roe')}", help=METRIC_HELP['roe'])
+        
+        m_val = f"{round(data['profit_margin']*100, 1)}%" if data.get('profit_margin') is not None else "-"
+        st.markdown(f"**Vinstmarginal:** {m_val} {get_label(data.get('profit_margin'), 'margin')}", help=METRIC_HELP['margin'])
+        
+        d_val = f"{round(data['debt_to_equity'], 1)}%" if data.get('debt_to_equity') is not None else "-"
+        st.markdown(f"**Skuldsättning (D/E):** {d_val} {get_label(data.get('debt_to_equity'), 'debt')}", help=METRIC_HELP['debt'])
+
+    with p_col2:
+        st.markdown("**Tillväxt & Trading-signaler**")
+        rg = data.get('rev_growth')
+        rg_str = f"{'+' if rg > 0 else ''}{round(rg*100, 1)}%" if rg is not None else "Saknas"
+        st.markdown(f"**Omsättningstillväxt:** {rg_str}", help=METRIC_HELP['rev_growth'])
+        st.markdown(f"**Fritt kassaflöde (FCF):** {format_large_number(data.get('fcf'), curr_sym)}", help=METRIC_HELP['fcf'])
+        
+        rvol = data.get('rvol')
+        if rvol is not None:
+            rvol_tag = "🔥 Hög aktivitet" if rvol >= 1.5 else "Normal" if rvol >= 0.7 else "Låg"
+            st.markdown(f"**Relativ volym (RVOL):** {round(rvol, 2)}x ({rvol_tag})", help=METRIC_HELP['rvol'])
+        else:
+            st.markdown("**Relativ volym (RVOL):** Saknas", help=METRIC_HELP['rvol'])
+            
+        sp = data.get('short_pct')
+        sp_str = f"{round(sp*100, 2)}%" if sp is not None else "Saknas"
+        st.markdown(f"**Blankningsgrad:** {sp_str}", help=METRIC_HELP['short'])
+
+    s_ret = data.get('stock_1y_ret')
+    b_ret = data.get('benchmark_1y_ret')
+    b_name = data.get('benchmark_name', 'Index')
+    if s_ret is not None and b_ret is not None:
+        diff = s_ret - b_ret
+        if diff >= 0:
+            st.info(f"⚖️ **Slår börsen (1 år):** Aktien är **{'+' if s_ret > 0 else ''}{round(s_ret, 1)}%** jämfört med {b_name} (**{'+' if b_ret > 0 else ''}{round(b_ret, 1)}%**) → **+{round(diff, 1)} procentenheter** bättre.")
+        else:
+            st.info(f"⚖️ **Efter börsen (1 år):** Aktien är **{'+' if s_ret > 0 else ''}{round(s_ret, 1)}%** jämfört med {b_name} (**{'+' if b_ret > 0 else ''}{round(b_ret, 1)}%**) → **{round(diff, 1)} procentenheter** svagare.")
 
     st.markdown("### 📰 Nyheter & Varningsklockor")
     has_news = False
@@ -375,16 +655,18 @@ def show_full_analysis(data, ticker, context_key):
     if not has_news:
         st.write("Hittade inga aktuella nyheter för tillfället.")
 
+    # --- UPPDELNING AV DATA MED ?-FÖRKLARINGAR ---
     st.markdown("### 📊 Uppdelning av data")
     col1, col2 = st.columns(2)
     with col1:
         st.subheader("Faktorer")
-        st.write(f"**P/E:** {round(data['pe'], 2) if data['pe'] else '-'} {get_label(data['pe'], 'pe')}")
-        st.write(f"**PEG:** {round(data['peg'], 2) if data['peg'] else '-'} {get_label(data['peg'], 'peg')}")
-        st.write(f"**Utdelning:** {round(data['div'] * 100, 2) if data['div'] else 0}% {get_label(data['div'], 'div')}")
-        st.write(f"**RSI (14):** {round(data['rsi'], 0) if data['rsi'] else '-'} {get_label(data['rsi'], 'rsi')}")
+        st.markdown(f"**P/E (Idag):** {round(data['pe'], 2) if data['pe'] else '-'} {get_label(data['pe'], 'pe')}", help=METRIC_HELP['pe'])
+        st.markdown(f"**Forward P/E (Nästa år):** {round(data['forward_pe'], 2) if data.get('forward_pe') else '-'} {get_label(data.get('forward_pe'), 'pe')}", help=METRIC_HELP['forward_pe'])
+        st.markdown(f"**PEG:** {round(data['peg'], 2) if data['peg'] else '-'} {get_label(data['peg'], 'peg')}", help=METRIC_HELP['peg'])
+        st.markdown(f"**Utdelning:** {round(data['div'] * 100, 2) if data['div'] else 0}% {get_label(data['div'], 'div')}", help=METRIC_HELP['div'])
+        st.markdown(f"**RSI (14):** {round(data['rsi'], 0) if data['rsi'] else '-'} {get_label(data['rsi'], 'rsi')}", help=METRIC_HELP['rsi'])
         trend_val = (data['ma50'] - data['ma200']) if (data['ma50'] and data['ma200']) else None
-        st.write(f"**Trend:** {get_label(trend_val, 'trend')}")
+        st.markdown(f"**Trend:** {get_label(trend_val, 'trend')}", help=METRIC_HELP['trend'])
     with col2:
         st.subheader("Poäng (Totalt)")
         for k, v in data['breakdown'].items(): st.write(f"**{k}:** {v}")
@@ -395,12 +677,21 @@ def show_full_analysis(data, ticker, context_key):
         hist_df = pd.DataFrame({'Månad': list(data['historical_scores'].keys()), 'Poäng': list(data['historical_scores'].values())})
         st.altair_chart(alt.Chart(hist_df).mark_bar(color='#2ecc71').encode(x=alt.X('Månad', sort=None, title=''), y=alt.Y('Poäng', scale=alt.Scale(domain=[0, 100]))), use_container_width=True)
 
-    st.markdown("### 📈 Kursutveckling (5 år)")
-    if not data['hist_5y'].empty:
-        df_5y = data['hist_5y'].reset_index()
-        df_5y.columns = ['Datum', 'Pris']
-        st.altair_chart(alt.Chart(df_5y).mark_line(color='#3498db').encode(x=alt.X('Datum', title=''), y=alt.Y('Pris', scale=alt.Scale(zero=False))), use_container_width=True)
-
+    st.markdown("### 📈 Kursutveckling (5 år), MA50 & MA200")
+    df_5y = data.get('hist_5y_df')
+    if df_5y is not None and not df_5y.empty:
+        df_melted = df_5y.melt('Datum', var_name='Linje', value_name='Värde').dropna()
+        chart = alt.Chart(df_melted).mark_line().encode(
+            x=alt.X('Datum:T', title=''),
+            y=alt.Y('Värde:Q', title=f'Pris ({curr_sym})', scale=alt.Scale(zero=False)),
+            color=alt.Color(
+                'Linje:N',
+                scale=alt.Scale(domain=['Pris', 'MA50', 'MA200'], range=['#3498db', '#2ecc71', '#e67e22']),
+                legend=alt.Legend(title="")
+            ),
+            tooltip=['Datum:T', 'Linje:N', alt.Tooltip('Värde:Q', format='.2f')]
+        )
+        st.altair_chart(chart, use_container_width=True)
 
 # --- Callback Funktioner ---
 def set_analyze_winner(ticker):
@@ -412,7 +703,6 @@ def clear_analyze_winner():
 # --- Streamlit Gränssnitt ---
 st.set_page_config(page_title="Aktierankaren Pro", page_icon="📈", layout="centered")
 
-# --- Hantera session state ---
 if 'current_ticker' not in st.session_state: st.session_state.current_ticker = None
 if 'stock_data' not in st.session_state: st.session_state.stock_data = None
 if 'watchlist_data' not in st.session_state: st.session_state.watchlist_data = {}
@@ -512,7 +802,7 @@ with tab2:
                     with col_neg:
                         st.error("\n".join([f"- {r}" for r in data['risks']]))
                         if data['upper_band']: st.write(f"**Sälj-motstånd:** ~{round(data['upper_band'], 2)}")
-                    st.write(f"**Snabbfakta:** P/E: {round(data['pe'], 2) if data['pe'] else '-'} | PEG: {round(data['peg'], 2) if data['peg'] else '-'} | Utdelning: {round(data['div'] * 100, 2) if data['div'] else 0}%")
+                    st.write(f"**Snabbfakta:** P/E: {round(data['pe'], 2) if data['pe'] else '-'} | Fwd P/E: {round(data['forward_pe'], 2) if data.get('forward_pe') else '-'} | PEG: {round(data['peg'], 2) if data['peg'] else '-'} | Utdelning: {round(data['div'] * 100, 2) if data['div'] else 0}%")
             st.markdown("---")
 
 # --- FLIK 3: Top Listan ---
@@ -595,7 +885,7 @@ with tab4:
                     show_full_analysis(data, ticker, f"winner_view_{ticker}")
                 else:
                     st.error("Kunde tyvärr inte hämta djupdata för denna aktie just nu.")
-            except Exception as e:
+            except Exception:
                 st.error("Ett tekniskt fel uppstod vid hämtningen från Yahoo Finance. Försök med en annan aktie!")
     
     else:
